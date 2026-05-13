@@ -2,6 +2,7 @@ import io
 import os
 import re
 import csv
+import json
 import time
 from datetime import datetime
 from dotenv import load_dotenv
@@ -382,70 +383,317 @@ def handle_docs(message):
                 return
 
             reader = pypdf.PdfReader(io.BytesIO(content_bytes))
-            pdf_text = ""
-            for page in reader.pages:
-                pdf_text += page.extract_text() or ""
-
+            
             year_match = re.search(r"\b(20\d{2})\b", filename)
             default_year = int(year_match.group(1)) if year_match else datetime.now().year
 
-            block_iterator = list(re.finditer(r"(?:^|\n)(\d{2}/\d{2}\b)", pdf_text))
-            for i, match in enumerate(block_iterator):
-                date_str_raw = match.group(1)
-                start_idx = match.end()
-                end_idx = block_iterator[i+1].start() if i+1 < len(block_iterator) else len(pdf_text)
-                chunk = pdf_text[start_idx:end_idx].strip()
+            ninerouter_key = os.getenv("NINEROUTER_API_KEY", "").strip()
+            ninerouter_base = os.getenv("NINEROUTER_BASE_URL", "http://localhost:20128/v1").strip()
+            ninerouter_model = os.getenv("NINEROUTER_MODEL", "kr/MiniMax-M2.5").strip()
+            gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+            
+            if ninerouter_key or gemini_key:
+                provider_name = f"9Router ({ninerouter_model})" if ninerouter_key else "Gemini AI"
+                bot.edit_message_text(f"⏳ <b>Reconstructing tabular statement columns via {provider_name}...</b>", chat_id=message.chat.id, message_id=status_msg.message_id, parse_mode="HTML")
+                
+                client = None
+                gen_config = None
+                if gemini_key:
+                    from google import genai
+                    from google.genai import types
+                    client = genai.Client(api_key=gemini_key)
+                    gen_config = types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        max_output_tokens=8192,
+                        temperature=0.1
+                    )
+                
+                chunk_size = 10
+                chunks = []
+                for idx_start in range(0, len(reader.pages), chunk_size):
+                    chunk_pages = reader.pages[idx_start:idx_start+chunk_size]
+                    chunk_text = ""
+                    for offset, p in enumerate(chunk_pages):
+                        chunk_text += f"--- PAGE {idx_start+offset+1} ---\n" + (p.extract_text() or "") + "\n\n"
+                    if chunk_text.strip():
+                        chunks.append((idx_start+1, min(idx_start+chunk_size, len(reader.pages)), chunk_text))
+                        
+                total_chunks = len(chunks)
+                import time
+                import requests
+                for idx_chunk, (start_p, end_p, c_text) in enumerate(chunks):
+                    bot.edit_message_text(f"⏳ <b>Reconstructing statement chunk {idx_chunk+1}/{total_chunks} (Pages {start_p}-{end_p}) via {provider_name}...</b>", chat_id=message.chat.id, message_id=status_msg.message_id, parse_mode="HTML")
+                    
+                    pdf_prompt = (
+                        f"Analyze the following extracted raw text from pages {start_p} to {end_p} of a bank e-statement. "
+                        "Reconstruct the layout to identify every single genuine financial transaction row accurately. "
+                        "For each transaction found, extract and output the following JSON fields precisely:\n"
+                        "1. 'date': The formatted transaction date strictly as 'MM/DD/YYYY' (use the statement year or infer if missing).\n"
+                        "2. 'merchant': Clean merchant description or transfer beneficiary details.\n"
+                        "3. 'amount': The absolute positive numeric mutation amount (do not include currency symbols).\n"
+                        "4. 'is_income': true if the transaction represents money received (Credit/CR), false if it is an outgoing payment/expense (Debit/DB).\n"
+                        "5. 'category': A suggested standard category (e.g., Food & Dining, Utilities, Transfer, Income, General).\n"
+                        "CRITICAL INSTRUCTIONS:\n"
+                        "- Exclude all page headers, footers, account running total balances, or summary blocks.\n"
+                        "- Automatically identify and exclude any transactions that represent self-transfers between the user's personal accounts or e-wallets (e.g. transfers containing 'Nur Iman Affandi', 'GOPAY', 'OVO', 'ShopeePay', or personal secondary bank transfers).\n"
+                        "Respond strictly in valid JSON format as a JSON array of objects exactly as follows:\n"
+                        "[\n"
+                        "  {\"date\": \"05/12/2026\", \"merchant\": \"Superindo\", \"amount\": 185000.0, \"is_income\": false, \"category\": \"Groceries\"}\n"
+                        "]\n"
+                        "Do not include markdown codeblocks, conversational text, or extraneous wrappers.\n\n"
+                        f"Chunk Content:\n{c_text}"
+                    )
+                    
+                    # Proactively pace requests if there are many chunks to respect RPM constraints
+                    if idx_chunk > 0 and total_chunks > 5:
+                        time.sleep(3)
+                        
+                    res_text = ""
+                    if ninerouter_key:
+                        url = f"{ninerouter_base.rstrip('/')}/chat/completions"
+                        headers = {
+                            "Authorization": f"Bearer {ninerouter_key}",
+                            "Content-Type": "application/json"
+                        }
+                        payload = {
+                            "model": ninerouter_model,
+                            "messages": [{"role": "user", "content": pdf_prompt}],
+                            "temperature": 0.1,
+                            "stream": False
+                        }
+                        try:
+                            resp = requests.post(url, headers=headers, json=payload, timeout=120)
+                            print(f"9Router status code: {resp.status_code}")
+                            if resp.status_code == 404 and "<!DOCTYPE html>" in resp.text:
+                                alt_url = url.replace("/v1/chat/completions", "/api/v1/chat/completions")
+                                print(f"9Router returned 404 webpage. Retrying alternate subpath: {alt_url}")
+                                resp = requests.post(alt_url, headers=headers, json=payload, timeout=120)
+                                print(f"9Router alternate status code: {resp.status_code}")
+                                
+                            if resp.status_code == 200:
+                                r_text_str = resp.text.strip()
+                                if r_text_str.startswith("data:"):
+                                    acc_str = ""
+                                    for sse_line in r_text_str.splitlines():
+                                        sse_line = sse_line.strip()
+                                        if sse_line.startswith("data:"):
+                                            sse_data = sse_line[5:].strip()
+                                            if sse_data == "[DONE]":
+                                                continue
+                                            try:
+                                                chunk_j = json.loads(sse_data)
+                                                acc_str += chunk_j.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                                            except Exception:
+                                                pass
+                                    res_text = acc_str.strip()
+                                    print(f"9Router SSE Stream successfully reconstructed ({len(res_text)} chars)")
+                                else:
+                                    try:
+                                        r_json = resp.json()
+                                        res_text = r_json.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                                    except Exception as e_dec:
+                                        print(f"9Router JSON decode fallback triggered: {e_dec}. Raw response body: {resp.text[:500]}")
+                                        res_text = resp.text.strip()
+                            else:
+                                print(f"9Router error status {resp.status_code}: {resp.text[:500]}")
+                        except Exception as e_nr:
+                            print(f"9Router exception: {e_nr}")
+                            
+                    # Seamless failover to direct Google client SDK if 9Router returned empty response or errored out
+                    if not res_text and client:
+                        print(f"Chunk {idx_chunk+1}: Failing over to direct Google GenAI SDK routes...")
+                        bot.edit_message_text(f"⏳ <b>Reconstructing statement chunk {idx_chunk+1}/{total_chunks} (Pages {start_p}-{end_p}) via Direct Gemini Fallback...</b>", chat_id=message.chat.id, message_id=status_msg.message_id, parse_mode="HTML")
+                        response = None
+                        max_retries = 2
+                        for attempt in range(max_retries + 1):
+                            try:
+                                response = client.models.generate_content(
+                                    model="gemini-2.5-flash",
+                                    contents=pdf_prompt,
+                                    config=gen_config
+                                )
+                                break
+                            except Exception as e_model:
+                                err_str = str(e_model)
+                                print(f"Chunk {idx_chunk+1} direct SDK error (gemini-2.5-flash) on attempt {attempt+1}: {err_str}")
+                                
+                                # Sequentially test GA candidate model endpoints to bypass v1beta API compatibility gaps
+                                fallback_candidates = ["gemini-2.0-flash", "gemini-1.5-flash-latest", "gemini-1.5-flash-8b", "gemini-1.5-flash-002"]
+                                for fb_model in fallback_candidates:
+                                    print(f"Chunk {idx_chunk+1}: Instantly attempting {fb_model} fallback channel...")
+                                    try:
+                                        response = client.models.generate_content(
+                                            model=fb_model,
+                                            contents=pdf_prompt,
+                                            config=gen_config
+                                        )
+                                        break
+                                    except Exception as e_fb:
+                                        print(f"Chunk {idx_chunk+1} direct SDK error ({fb_model} fallback): {e_fb}")
+                                        response = None
+                                        
+                                if response:
+                                    break
+                                    
+                                if "429" in err_str or "quota" in err_str.lower() or "exhausted" in err_str.lower():
+                                    delay = 15
+                                    delay_match = re.search(r'retryDelay\':\s*\'(\d+)s\'', err_str)
+                                    if delay_match:
+                                        delay = int(delay_match.group(1)) + 2
+                                    print(f"Rate limit detected. Sleeping for {delay} seconds before retrying loop...")
+                                    time.sleep(delay)
+                                    if attempt < max_retries:
+                                        continue
+                                break
+                        res_text = response.text.strip() if response and response.text else ""
+                                
+                    if not res_text:
+                        continue
+                        
+                    clean_text = re.sub(r'^```(?:json)?', '', res_text, flags=re.MULTILINE|re.IGNORECASE)
+                    clean_text = re.sub(r'```$', '', clean_text, flags=re.MULTILINE).strip()
+                    
+                    start_idx = clean_text.find("[")
+                    end_idx = clean_text.rfind("]")
+                    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+                        clean_text = clean_text[start_idx:end_idx+1]
+                        
+                    try:
+                        items = json.loads(clean_text)
+                    except Exception as e_json:
+                        print(f"Chunk {idx_chunk+1} partial recovery triggered: {e_json}")
+                        items = []
+                        object_blocks = re.findall(r'\{[^{}]*?"date"[^{}]*?\}', res_text, flags=re.DOTALL|re.IGNORECASE)
+                        for block in object_blocks:
+                            try:
+                                items.append(json.loads(block))
+                            except Exception:
+                                pass
+                                
+                    if isinstance(items, dict):
+                        items = [items]
+                    elif not isinstance(items, list):
+                        items = []
+                        
+                    for item in items:
+                        dt = item.get("date", f"01/01/{default_year}")
+                        merch = item.get("merchant", "Statement Entry")
+                        amt = float(item.get("amount", 0.0))
+                        inc = bool(item.get("is_income", False))
+                        cat = item.get("category", "General")
+                        
+                        desc_clean = merch.lower().replace(" ", "")
+                        if "nurimanaffandi" in desc_clean or all(p in merch.lower() for p in ["nur", "iman", "affandi"]):
+                            skipped += 1
+                            continue
+                            
+                        if inc:
+                            src = "Workplace 1" if "ekasurya" in merch.lower() else "Workplace 2"
+                            income_rows_batch.append([now_str, dt, src, merch, amt])
+                            imported_inc += 1
+                        else:
+                            expense_rows_batch.append([now_str, dt, merch, amt, cat])
+                            imported_exp += 1
+                        
+            else:
+                # Extract lines across all pages, splitting text properly
+                raw_lines = []
+                for page in reader.pages:
+                    text = page.extract_text() or ""
+                    for line in text.splitlines():
+                        cl = line.strip()
+                        if cl:
+                            raw_lines.append(cl)
 
-                if "saldo" in chunk.lower() or "bersambung" in chunk.lower():
-                    continue
+                # Accumulate transaction blocks statefully
+                tx_blocks = []
+                current_date = None
+                current_desc_lines = []
 
-                parts = date_str_raw.split("/")
-                try:
-                    day, month = int(parts[0]), int(parts[1])
-                    date_formatted = f"{month:02d}/{day:02d}/{default_year}"
-                except Exception:
-                    continue
+                # Keywords to ignore as full structural lines
+                ignore_keywords = [
+                    "saldo awal", "saldo akhir", "mutasi rekening", "halaman", 
+                    "keterangan", "tanggal", "pt bank central", "kcp ", "cabang ", 
+                    "bersambung ke halaman", "lanjutan dari halaman", "saldo mutasi"
+                ]
 
-                amount_strs = re.findall(r"\b(\d{1,3}(?:,\d{3})*\.\d{2}|\d{1,3}(?:\.\d{3})*,\d{2})\b", chunk)
-                if not amount_strs:
-                    amount_strs = re.findall(r"\b(\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+)\b", chunk)
-                if not amount_strs:
-                    continue
+                for line in raw_lines:
+                    lower_line = line.lower()
+                    if any(kw in lower_line for kw in ignore_keywords):
+                        continue
+                    
+                    # Check if line contains a transaction date pattern DD/MM
+                    date_match = re.search(r"\b(\d{2}/\d{2})\b", line)
+                    if date_match:
+                        # Save previous completed block
+                        if current_date and current_desc_lines:
+                            tx_blocks.append((current_date, " ".join(current_desc_lines)))
+                        
+                        current_date = date_match.group(1)
+                        current_desc_lines = [line]
+                    else:
+                        # Continuation of active transaction block
+                        if current_date:
+                            current_desc_lines.append(line)
 
-                valid_amounts = [parse_bca_amount(a) for a in amount_strs if parse_bca_amount(a) > 0]
-                if not valid_amounts:
-                    continue
+                # Flush final accumulated block
+                if current_date and current_desc_lines:
+                    tx_blocks.append((current_date, " ".join(current_desc_lines)))
 
-                amount = valid_amounts[0]
-                amount_str = amount_strs[0]
-                amt_idx = chunk.find(amount_str)
-                type_context = chunk[amt_idx:] if amt_idx != -1 else chunk
+                for date_str_raw, chunk in tx_blocks:
+                    if "saldo" in chunk.lower() or "bersambung" in chunk.lower():
+                        continue
 
-                is_credit = False
-                if re.search(r"\b(KR|CR|KREDIT)\b|CR\b|KR\b", type_context, flags=re.IGNORECASE):
-                    is_credit = True
-                elif re.search(r"\b(KR|CR|KREDIT)\b|CR\b|KR\b", chunk, flags=re.IGNORECASE):
-                    is_credit = not bool(re.search(r"\b(DB|DEBIT)\b|DB\b", type_context, flags=re.IGNORECASE))
+                    parts = date_str_raw.split("/")
+                    try:
+                        day, month = int(parts[0]), int(parts[1])
+                        date_formatted = f"{month:02d}/{day:02d}/{default_year}"
+                    except Exception:
+                        continue
 
-                desc = chunk
-                for a_str in amount_strs:
-                    desc = desc.replace(a_str, "")
-                desc = re.sub(r"\b(DB|CR|IDR|Rp)\b", "", desc, flags=re.IGNORECASE)
-                merchant = " ".join(desc.split())[:100] or "Statement Transfer"
+                    amount_strs = re.findall(r"\b(\d{1,3}(?:,\d{3})*\.\d{2}|\d{1,3}(?:\.\d{3})*,\d{2})\b", chunk)
+                    if not amount_strs:
+                        amount_strs = re.findall(r"\b(\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+)\b", chunk)
+                    if not amount_strs:
+                        continue
 
-                desc_clean = chunk.lower().replace(" ", "")
-                if "nurimanaffandi" in desc_clean or all(p in chunk.lower() for p in ["nur", "iman", "affandi"]) or "nur iman affandi" in chunk.lower():
-                    skipped += 1
-                    continue
+                    valid_amounts = [parse_bca_amount(a) for a in amount_strs if parse_bca_amount(a) > 0]
+                    if not valid_amounts:
+                        continue
 
-                if is_credit:
-                    source = "Workplace 1" if "ekasurya" in merchant.lower() else "Workplace 2"
-                    income_rows_batch.append([now_str, date_formatted, source, merchant, amount])
-                    imported_inc += 1
-                else:
-                    category = resolve_category(merchant)
-                    expense_rows_batch.append([now_str, date_formatted, merchant, amount, category])
-                    imported_exp += 1
+                    # Identify credit vs debit based on explicit transaction block markers
+                    is_credit = False
+                    if re.search(r"\b(KR|CR|KREDIT)\b|CR\b|KR\b", chunk, flags=re.IGNORECASE):
+                        is_credit = True
+                        if re.search(r"\b(DB|DEBIT)\b|DB\b", chunk, flags=re.IGNORECASE):
+                            # Compare indices to pick the operative mutation type indicator
+                            db_idx = max(chunk.upper().rfind("DB"), chunk.upper().rfind("DEBIT"))
+                            cr_idx = max(chunk.upper().rfind("CR"), chunk.upper().rfind("KREDIT"))
+                            if db_idx > cr_idx:
+                                is_credit = False
+
+                    # Transaction amounts appear left of running balances, take the first valid mutation amount
+                    amount = valid_amounts[0]
+                    
+                    desc = chunk
+                    for a_str in amount_strs:
+                        desc = desc.replace(a_str, "")
+                    desc = re.sub(r"\b(DB|CR|KR|IDR|Rp|\d{2}/\d{2})\b", "", desc, flags=re.IGNORECASE)
+                    merchant = " ".join(desc.split())[:100] or "Statement Transfer"
+
+                    desc_clean = chunk.lower().replace(" ", "")
+                    if "nurimanaffandi" in desc_clean or all(p in chunk.lower() for p in ["nur", "iman", "affandi"]) or "nur iman affandi" in chunk.lower():
+                        skipped += 1
+                        continue
+
+                    if is_credit:
+                        source = "Workplace 1" if "ekasurya" in merchant.lower() else "Workplace 2"
+                        income_rows_batch.append([now_str, date_formatted, source, merchant, amount])
+                        imported_inc += 1
+                    else:
+                        category = resolve_category(merchant)
+                        expense_rows_batch.append([now_str, date_formatted, merchant, amount, category])
+                        imported_exp += 1
 
         else:
             text_data = content_bytes.decode("utf-8", errors="ignore")
@@ -504,6 +752,217 @@ def handle_docs(message):
     except Exception as e:
         print(f"Exception handling standalone document upload: {e}")
         bot.reply_to(message, "⚠️ Failed to parse uploaded document stream directly into Sheets layout.", parse_mode="HTML")
+
+@bot.message_handler(content_types=['photo'])
+def handle_photo(message):
+    """Intercept receipt photos or statement screenshots to run automated OCR and extract structured details via AI Vision."""
+    ninerouter_key = os.getenv("NINEROUTER_API_KEY", "").strip()
+    ninerouter_base = os.getenv("NINEROUTER_BASE_URL", "http://localhost:20128/v1").strip()
+    ninerouter_model = os.getenv("NINEROUTER_MODEL", "kr/MiniMax-M2.5").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    
+    if not ninerouter_key and not gemini_key:
+        fallback_msg = (
+            "📸 <b>Photo Received!</b>\n\n"
+            "AI OCR processing is currently inactive (keys unconfigured).\n"
+            "Please reply with your item description and amount directly to log this record.\n"
+            "Example: <code>Superindo 185000</code>"
+        )
+        bot.reply_to(message, fallback_msg, parse_mode="HTML")
+        return
+        
+    provider_name = f"9Router ({ninerouter_model})" if ninerouter_key else "Gemini AI Vision"
+    status_msg = bot.reply_to(message, f"⏳ <b>Processing image contents...</b>\nAnalyzing records using {provider_name}...", parse_mode="HTML")
+    
+    try:
+        from PIL import Image
+        
+        # Grab the highest resolution photo version available
+        file_info = bot.get_file(message.photo[-1].file_id)
+        downloaded_file = bot.download_file(file_info.file_path)
+        
+        prompt = (
+            "Analyze this image which may be a single store receipt or a screenshot of a bank statement containing multiple transaction rows. "
+            "Extract every distinct transactional line item visible. For each item, identify the primary merchant/item description, the total numeric amount, "
+            "and determine if it represents an income or expense. Respond strictly in valid JSON format as a JSON array of objects exactly as follows:\n"
+            "[\n"
+            "  {\"merchant\": \"Store Name\", \"amount\": 150000.0, \"is_income\": false, \"category\": \"Food & Dining\"}\n"
+            "]\n"
+            "Do not include markdown codeblocks, backticks, or any additional conversational text."
+        )
+        
+        res_text = ""
+        if ninerouter_key:
+            import base64
+            import requests
+            encoded_img = base64.b64encode(downloaded_file).decode('utf-8')
+            url = f"{ninerouter_base.rstrip('/')}/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {ninerouter_key}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "model": ninerouter_model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded_img}"}}
+                        ]
+                    }
+                ],
+                "stream": False
+            }
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=120)
+                print(f"9Router Vision status code: {resp.status_code}")
+                if resp.status_code == 404 and "<!DOCTYPE html>" in resp.text:
+                    alt_url = url.replace("/v1/chat/completions", "/api/v1/chat/completions")
+                    print(f"9Router Vision returned 404 webpage. Retrying alternate subpath: {alt_url}")
+                    resp = requests.post(alt_url, headers=headers, json=payload, timeout=120)
+                    print(f"9Router Vision alternate status code: {resp.status_code}")
+                    
+                if resp.status_code == 200:
+                    r_text_str = resp.text.strip()
+                    if r_text_str.startswith("data:"):
+                        acc_str = ""
+                        for sse_line in r_text_str.splitlines():
+                            sse_line = sse_line.strip()
+                            if sse_line.startswith("data:"):
+                                sse_data = sse_line[5:].strip()
+                                if sse_data == "[DONE]":
+                                    continue
+                                try:
+                                    chunk_j = json.loads(sse_data)
+                                    acc_str += chunk_j.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                                except Exception:
+                                    pass
+                        res_text = acc_str.strip()
+                        print(f"9Router Vision SSE Stream successfully reconstructed ({len(res_text)} chars)")
+                    else:
+                        try:
+                            r_json = resp.json()
+                            res_text = r_json.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                        except Exception as e_dec:
+                            print(f"9Router Vision decode fallback triggered: {e_dec}. Raw body: {resp.text[:500]}")
+                            res_text = resp.text.strip()
+                else:
+                    print(f"9Router Vision error status {resp.status_code}: {resp.text[:500]}")
+            except Exception as e_nr:
+                print(f"9Router Vision exception: {e_nr}")
+                
+        # Fallover seamlessly to direct SDK vision processing if 9Router failed or returned empty payload
+        if not res_text and gemini_key:
+            print("Vision Handler: Failing over to direct Google GenAI SDK routes...")
+            status_msg = bot.edit_message_text("⏳ <b>Processing image contents...</b>\nAnalyzing records using Direct Gemini Fallback...", chat_id=message.chat.id, message_id=status_msg.message_id, parse_mode="HTML")
+            from google import genai
+            client = genai.Client(api_key=gemini_key)
+            img = Image.open(io.BytesIO(downloaded_file))
+            
+            response = None
+            fallback_candidates = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash-latest", "gemini-1.5-flash-8b", "gemini-1.5-flash-002"]
+            for fb_model in fallback_candidates:
+                print(f"Vision Handler: Attempting direct model route {fb_model}...")
+                try:
+                    response = client.models.generate_content(
+                        model=fb_model,
+                        contents=[prompt, img]
+                    )
+                    break
+                except Exception as e_model:
+                    print(f"Vision fallback failed for {fb_model}: {e_model}")
+                    response = None
+            res_text = response.text.strip() if response and response.text else ""
+            
+        print(f"Raw Vision response: {res_text}")
+        
+        # Strip markdown codeblocks completely using robust regex
+        clean_text = re.sub(r'^```(?:json)?', '', res_text, flags=re.MULTILINE|re.IGNORECASE)
+        clean_text = re.sub(r'```$', '', clean_text, flags=re.MULTILINE).strip()
+            
+        # Extract first array bracket block if any text prefixes/suffixes persist
+        start_idx = clean_text.find("[")
+        end_idx = clean_text.rfind("]")
+        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+            clean_text = clean_text[start_idx:end_idx+1]
+        else:
+            # Fallback if returned as a lone object
+            s_obj = clean_text.find("{")
+            e_obj = clean_text.rfind("}")
+            if s_obj != -1 and e_obj != -1 and e_obj > s_obj:
+                clean_text = clean_text[s_obj:e_obj+1]
+                
+        data = json.loads(clean_text)
+        
+        if isinstance(data, dict):
+            items = [data]
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+            
+        if not items:
+            bot.edit_message_text("⚠️ <b>No recognizable transaction rows extracted from image.</b> Please input natively.", chat_id=message.chat.id, message_id=status_msg.message_id, parse_mode="HTML")
+            return
+            
+        bot.edit_message_text(f"✅ <b>AI extracted {len(items)} row(s) from image.</b> Presenting interactive confirmations:", chat_id=message.chat.id, message_id=status_msg.message_id, parse_mode="HTML")
+        
+        for idx, item in enumerate(items):
+            merchant = item.get("merchant", "Extracted Item")
+            amount = float(item.get("amount", 0.0))
+            is_income = bool(item.get("is_income", False))
+            category_or_source = item.get("category", "General")
+            
+            if is_income:
+                category_or_source = "Workplace 1" if "ekasurya" in merchant.lower() else "Workplace 2"
+                
+            now_str = datetime.now().strftime("%m/%d/%Y %H:%M:%S")
+            date_str = datetime.now().strftime("%m/%d/%Y")
+            
+            # Use hyphenated key format to prevent splitting collisions during callback resolution
+            entry_id = f"photo-{message.message_id}-{idx}"
+            
+            # Cap storage memory footprint safely
+            if len(PENDING_ENTRIES) > 100:
+                PENDING_ENTRIES.pop(next(iter(PENDING_ENTRIES)))
+                
+            PENDING_ENTRIES[entry_id] = {
+                'merchant': merchant,
+                'amount': amount,
+                'is_income': is_income,
+                'category_or_source': category_or_source,
+                'now_str': now_str,
+                'date_str': date_str
+            }
+            
+            type_lbl = "📈 Income" if is_income else "📉 Expense"
+            lbl_field = "Source" if is_income else "Category"
+            
+            summary_text = (
+                f"❓ <b>Confirm Image Extraction ({idx+1}/{len(items)})</b>\n\n"
+                f"🏪 <b>Description:</b> <code>{merchant}</code>\n"
+                f"💵 <b>Amount:</b> <code>Rp {amount:,.2f}</code>\n"
+                f"🏷️ <b>Type:</b> {type_lbl}\n"
+                f"📂 <b>{lbl_field}:</b> <code>{category_or_source}</code>\n\n"
+                f"<i>Does this look correct? Choose an action below:</i>"
+            )
+
+            markup = types.InlineKeyboardMarkup(row_width=2)
+            btn_confirm = types.InlineKeyboardButton("✅ Confirm & Submit", callback_data=f"submit_{entry_id}")
+            btn_edit = types.InlineKeyboardButton("✏️ Edit Type/Category", callback_data=f"edit_{entry_id}")
+            btn_cancel = types.InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_{entry_id}")
+            markup.add(btn_confirm)
+            markup.add(btn_edit, btn_cancel)
+            
+            bot.reply_to(message, summary_text, parse_mode="HTML", reply_markup=markup)
+            
+    except Exception as e:
+        print(f"Error handling receipt/statement image: {e}")
+        import traceback
+        traceback.print_exc()
+        bot.edit_message_text("⚠️ <b>Failed to parse image using AI vision.</b> Please input details manually.", chat_id=message.chat.id, message_id=status_msg.message_id, parse_mode="HTML")
+
 
 @bot.message_handler(func=lambda message: True)
 def handle_text(message):
@@ -573,7 +1032,7 @@ def handle_text(message):
         else:
             category_or_source = explicit_category if explicit_category else resolve_category(merchant)
 
-        entry_id = f"{message.message_id}_{idx}"
+        entry_id = f"{message.message_id}-{idx}"
         
         # Memory leak prevention: cap pending entries at 100
         if len(PENDING_ENTRIES) > 100:
@@ -623,7 +1082,7 @@ def main():
     
     while True:
         try:
-            bot.polling(none_stop=True, interval=0, timeout=20)
+            bot.polling(none_stop=True, interval=0, timeout=20, request_timeout=60)
         except KeyboardInterrupt:
             print("\n🛑 Shutting down Telegram bot gracefully upon user request...")
             break
