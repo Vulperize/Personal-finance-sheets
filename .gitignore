@@ -1,0 +1,18 @@
+# Environments
+venv/
+env/
+.env
+
+# Credentials & Tokens
+token.json
+credentials.json
+client_secret_*.json
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS generated files
+.DS_Store
+Thumbs.db
