@@ -21,7 +21,7 @@ load_dotenv()
 
 # Google Sheets Configuration
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets']
-SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "1Ou3eNm3aVXKWZZiM3RCDloPUZ7z09lKYnIeRocbjY7M")
+SPREADSHEET_ID = os.getenv("SPREADSHEET_ID")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN) if TELEGRAM_BOT_TOKEN else None
